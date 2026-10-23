@@ -107,7 +107,12 @@ text        строка, только для kind = text
 
 `status`: `auto` (прошёл пороги) → `review` (на проверку) → `verified` / `rejected` (решение человека).
 
-Сами примитивы листа (до 100 тыс. элементов) в git не кладём: их пересчитывают из PDF за секунды.
+Сами примитивы листа (до 171 тыс. элементов) в git не кладём: их пересчитывают из PDF за секунды.
+Для обмена и отладки их можно записать: `python extract.py <папки> --out data/primitives/sheets` —
+по JSON на лист (`save_page`; поля листа `sheet, source, sha256, pymupdf, units, width, height,
+rotation` и список `primitives` в формате выше). 25 листов — 233 МБ (0,7–50 МБ на лист), папка `data/`
+вне git. `load_page(json, source=pdf)` читает лист обратно (usc E1.1 — 1,4 с) и, если дан исходник,
+проверяет `sha256` и версию PyMuPDF.
 
 ## 4. Конвейер
 
@@ -190,10 +195,11 @@ COCO (px) ──► B. перенос рамок на страницу ──┐
 | 5 | `review.py` | — | Листы проверки; выборочная точность авторазметки посчитана |
 | 6 | `export.py` | Маленький лист → граф с верными метками | Граф и маски для ML; функция P/R/F1 по примитивам для Никиты |
 
-Запуск (тесты — `python -m pytest tests`, 31 тест):
+Запуск (тесты — `python -m pytest tests`, 34 теста):
 
 ```bash
 python extract.py <папки с PDF/SVG>                    # сводка по листам и время
+python extract.py <папки с PDF/SVG> --out data/primitives/sheets  # + примитивы в JSON по листам
 python coords.py <папки с PDF/SVG> [--json рамки.json] # рамки COCO в pt
 python templates.py <папки с PDF/SVG> --out <папка>   # templates.json + thumbs.pdf
 ```

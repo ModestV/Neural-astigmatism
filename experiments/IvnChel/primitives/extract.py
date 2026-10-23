@@ -15,8 +15,8 @@ PyMuPDF отдаёт и пути, и текст в координатах неп
 Только PyMuPDF и стандартная библиотека: numpy в проекте пока нет (см. «Что обсудить», п. 2).
 Точки для сравнения формы (`sample_points`) считаются по запросу, а не для всего листа сразу.
 
-Запуск на папке с чертежами — сводка по листам и время извлечения:
-    python extract.py <папка или файлы ...> [--json сводка.json]
+Запуск на папке с чертежами — сводка по листам, время и (с `--out`) примитивы в JSON по листам:
+    python extract.py <папка или файлы ...> [--json сводка.json] [--out data/primitives/sheets]
 """
 
 from __future__ import annotations
@@ -436,6 +436,66 @@ def summary(page: PagePrimitives) -> dict:
     }
 
 
+def save_page(page: PagePrimitives, path: Path | str) -> None:
+    """Записать примитивы листа в JSON (компактно: на плотный лист — десятки МБ).
+
+    Вместе с примитивами пишем `sha256` исходного файла и версию PyMuPDF: id примитивов верны,
+    только пока не поменялись ни PDF, ни PyMuPDF (PLAN.md, «Риски»). Координаты — pt видимой
+    страницы, округлены до 1e-4.
+    """
+    data = {
+        "sheet": page.sheet,
+        "source": Path(page.source).name,
+        "sha256": page.sha256,
+        "pymupdf": page.pymupdf,
+        "units": "pt",
+        "width": page.width,
+        "height": page.height,
+        "rotation": page.rotation,
+        "primitives": [p.to_dict() for p in page.primitives],
+    }
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(data, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
+
+
+def _path_item(prim_id: str) -> tuple[int | None, int]:
+    """Номера из id: `<лист>/<путь>/<элемент>` → (путь, элемент), у текста → (None, слово)."""
+    head, second, third = prim_id.rsplit("/", 2)
+    if head.endswith("/t"):  # текст: <лист>/t/<фрагмент>/<слово>
+        return None, int(third)
+    return int(second), int(third)
+
+
+def load_page(path: Path | str, source: Path | str | None = None) -> PagePrimitives:
+    """Прочитать лист, записанный `save_page`.
+
+    Если дан исходный PDF/SVG, проверяем, что его `sha256` и текущая версия PyMuPDF совпадают
+    с записанными; иначе id примитивов могли «поплыть» — ValueError.
+    """
+    data = json.loads(Path(path).read_text(encoding="utf-8"))
+    if source is not None:
+        if file_sha256(Path(source)) != data["sha256"]:
+            raise ValueError(f"{path}: sha256 файла {source} не совпадает с записанным")
+        if pymupdf.VersionBind != data["pymupdf"]:
+            raise ValueError(f"{path}: записано PyMuPDF {data['pymupdf']}, "
+                             f"а установлено {pymupdf.VersionBind}")
+    styles: dict[str, dict] = {}  # одинаковые стили — один объект, как после извлечения
+    prims = []
+    for d in data["primitives"]:
+        key = json.dumps(d["style"], sort_keys=True)
+        style = styles.setdefault(key, d["style"])
+        if isinstance(style.get("dir"), list):
+            style["dir"] = tuple(style["dir"])
+        b = d["bbox"]
+        path_idx, item = _path_item(d["id"])
+        prims.append(Primitive(d["id"], d["kind"], tuple((x, y) for x, y in d["points"]),
+                               (b["x"], b["y"], b["w"], b["h"]), style, d["layer"], d["seqno"],
+                               path_idx, item, d.get("text")))
+    return PagePrimitives(data["sheet"], data["source"], data["sha256"], data["pymupdf"],
+                          data["width"], data["height"], data["rotation"], prims, 0.0)
+
+
 def find_sources(paths: list[Path]) -> list[Path]:
     """PDF и SVG из списка файлов и папок (папки — рекурсивно), по алфавиту."""
     out: list[Path] = []
@@ -451,14 +511,22 @@ def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     parser.add_argument("paths", nargs="+", type=Path, help="PDF, SVG или папки с ними")
     parser.add_argument("--json", type=Path, help="куда записать сводку")
+    parser.add_argument("--out", type=Path,
+                        help="папка для примитивов: по файлу <лист>.json на лист")
     args = parser.parse_args(argv)
     rows = []
     for src in find_sources(args.paths):
-        row = summary(extract_page(src))
+        page = extract_page(src)
+        row = summary(page)
         rows.append(row)
+        saved = ""
+        if args.out:
+            target = args.out / f"{page.sheet}.json"
+            save_page(page, target)
+            saved = f"  → {target.name} {target.stat().st_size / 2**20:.1f} МБ"
         print(f"{row['sheet']:42s} {row['primitives']:7d} прим. {row['paths']:6d} путей "
               f"rot {row['rotation']:3d}  {row['kinds']}  fill→line {row['fill_as_line']}  "
-              f"слоёв {row['layers']}  {row['seconds']:.2f} с", flush=True)
+              f"слоёв {row['layers']}  {row['seconds']:.2f} с{saved}", flush=True)
     if args.json:
         args.json.write_text(json.dumps(rows, ensure_ascii=False, indent=1), encoding="utf-8")
 

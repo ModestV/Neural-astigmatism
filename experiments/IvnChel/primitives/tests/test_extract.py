@@ -1,5 +1,6 @@
 """Тесты извлечения примитивов (шаг 1 плана) на синтетических PDF и SVG."""
 
+import json
 import math
 import random
 import sys
@@ -11,7 +12,8 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from extract import GridIndex, extract_page, is_visible, sample_points  # noqa: E402
+from extract import (  # noqa: E402
+    GridIndex, extract_page, is_visible, load_page, main, sample_points, save_page)
 from synth import basic_page, basic_svg  # noqa: E402
 
 
@@ -173,3 +175,55 @@ def test_page_query_uses_index(tmp_path):
     page = extract_page(basic_page(tmp_path / "a.pdf"), sheet="a")
     found = {p.id for p in page.query((85, 35, 30, 30))}
     assert found == {f"a/1/{k}" for k in range(4)}
+
+
+def test_save_and_load_roundtrip(tmp_path):
+    """Лист → JSON → лист: те же примитивы, координаты с точностью до 1e-4 pt."""
+    src = basic_page(tmp_path / "a.pdf", rotate=270, layer="LIGHT FIX")
+    page = extract_page(src, sheet="a")
+    out = tmp_path / "sheets" / "a.json"
+    save_page(page, out)
+
+    data = json.loads(out.read_text(encoding="utf-8"))
+    assert data["sheet"] == "a" and data["source"] == "a.pdf" and data["units"] == "pt"
+    assert data["sha256"] == page.sha256 and data["pymupdf"] == pymupdf.VersionBind
+    assert (data["width"], data["height"], data["rotation"]) == (100, 200, 270)
+    assert len(data["primitives"]) == len(page.primitives)
+
+    loaded = load_page(out, source=src)  # с проверкой sha256 и версии
+    assert [p.id for p in loaded.primitives] == [p.id for p in page.primitives]
+    for a, b in zip(loaded.primitives, page.primitives):
+        assert (a.kind, a.layer, a.seqno, a.path, a.item, a.text) == \
+            (b.kind, b.layer, b.seqno, b.path, b.item, b.text)
+        flat = [v for pt in b.points for v in pt]
+        assert [v for pt in a.points for v in pt] == pytest.approx(flat, abs=1e-4)
+        assert a.bbox == pytest.approx(b.bbox, abs=1e-4)
+        assert json.dumps(a.style) == json.dumps(b.style)
+    # индекс и запросы работают и у загруженного листа
+    box = (35, 85, 30, 30)
+    assert {p.id for p in loaded.query(box)} == {p.id for p in page.query(box)}
+
+
+def test_load_detects_changed_pdf_or_version(tmp_path):
+    src = basic_page(tmp_path / "a.pdf")
+    out = tmp_path / "a.json"
+    save_page(extract_page(src, sheet="a"), out)
+    other = basic_page(tmp_path / "b.pdf", rotate=90)
+    with pytest.raises(ValueError, match="sha256"):
+        load_page(out, source=other)
+    data = json.loads(out.read_text(encoding="utf-8"))
+    data["pymupdf"] = "0.0.1"
+    out.write_text(json.dumps(data), encoding="utf-8")
+    with pytest.raises(ValueError, match="PyMuPDF"):
+        load_page(out, source=src)
+    assert load_page(out).sheet == "a"  # без исходника не проверяем
+
+
+def test_cli_out_writes_one_file_per_sheet(tmp_path):
+    folder = tmp_path / "drawings"
+    folder.mkdir()
+    basic_page(folder / "a.pdf")
+    basic_svg(folder / "s.svg")
+    main([str(folder), "--out", str(tmp_path / "sheets")])
+    assert sorted(f.name for f in (tmp_path / "sheets").iterdir()) == ["a.json", "s.json"]
+    assert load_page(tmp_path / "sheets" / "s.json").sheet == "s"
