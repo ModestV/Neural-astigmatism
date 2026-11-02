@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import json
+import os
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -20,7 +21,9 @@ Image.MAX_IMAGE_PIXELS = None
 ROOT = Path(__file__).resolve().parents[2]
 DATA = ROOT / "data" / "real" / "supertest"
 IMAGES = DATA / "images" / "default"
-ANN = DATA / "annotations" / "instances_default.json"
+# Файл разметки можно подменить переменной окружения SYMSPOT_ANN (имя файла в annotations/),
+# например instances_default_v21.json после аудита разметки v2.
+ANN = DATA / "annotations" / os.environ.get("SYMSPOT_ANN", "instances_default.json")
 OUT = ROOT / "outputs" / "research"
 
 # Семейство листа (комплект одного проектировщика) по имени файла.

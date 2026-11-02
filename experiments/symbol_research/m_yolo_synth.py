@@ -27,6 +27,7 @@ from pathlib import Path
 import common
 import cv2
 import numpy as np
+import synth_aug
 import yolo_common as yc
 
 RAW_CONF = 0.05
@@ -47,13 +48,16 @@ P_BLUR = 0.3
 P_ADJACENT = 0.2  # доля символов, ставящихся вплотную к уже вставленному
 P_NO_SYMBOLS = 0.04  # тайлы без символов (только дистракторы)
 MAX_BG_INK = 0.2  # фоны с большей долей чернил (сплошные заливки) отбрасываются
+GEN_VERSIONS = ("v1", "v2")  # v1: исходный генератор H3; v2: перо, растяжение, сетки (synth_aug)
+P_GRID = 0.25  # gen v2: вероятность наложить регулярную сетку на фон
 
 
 class Pool:
     """Листы других семейств как источник фонов, фрагментов текста и дистракторов."""
 
-    def __init__(self, family: str, rng: random.Random) -> None:
+    def __init__(self, family: str, rng: random.Random, gen: str = "v1") -> None:
         self.rng = rng
+        self.bank = synth_aug.PenBank()  # кэш перерисовок пером для gen v2
         sheets = common.load_sheets()
         # фоны и тексты только с листов других семейств: листы целевого семейства не используются
         self.grays = [s.load_gray() for s in sheets if s.family != family]
@@ -63,6 +67,10 @@ class Pool:
             if fam != family:
                 self.distractors += [trim(c) for c in common.legend_crops(fam).values()]
         self.distractors = [d for d in self.distractors if d is not None]
+        self.excluded: list = []  # gen v2: помехи, похожие на эталоны цели (эталон, индекс, NCC)
+        if gen == "v2":
+            own = [t for v in common.legend_crops(family).values() if (t := trim(v)) is not None]
+            self.distractors, self.excluded = synth_aug.exclude_similar(self.distractors, own)
 
     def background(self, empty: bool) -> np.ndarray:
         rng = self.rng
@@ -129,8 +137,16 @@ def trim(a: np.ndarray, thr: int = 180) -> np.ndarray | None:
     return a[ys.min() : ys.max() + 1, xs.min() : xs.max() + 1].copy()
 
 
-def augment_symbol(crop: np.ndarray, rng: random.Random) -> np.ndarray | None:
-    """Поворот на k*90, масштаб, утолщение/утоньшение на ~1 px, размытие, обрезка до чернил."""
+def augment_symbol(
+    crop: np.ndarray,
+    rng: random.Random,
+    gen: str = "v1",
+    bank: synth_aug.PenBank | None = None,
+) -> np.ndarray | None:
+    """Поворот на k*90, масштаб, утолщение/утоньшение на ~1 px, размытие, обрезка до чернил.
+    gen="v2": конвейер synth_aug.augment_symbol_v2 (перо, анизотропный масштаб)."""
+    if gen == "v2":
+        return synth_aug.augment_symbol_v2(crop, rng, bank)
     a = np.rot90(crop, rng.randrange(4)).copy()
     s = rng.uniform(*SCALE_RANGE)
     a = cv2.resize(a, None, fx=s, fy=s, interpolation=cv2.INTER_AREA if s < 1 else cv2.INTER_LINEAR)
@@ -160,9 +176,16 @@ def make_tile(
     crops: dict[int, np.ndarray],
     queue: list[int],
     rng: random.Random,
+    gen: str = "v1",
 ) -> tuple[np.ndarray, list[yc.Box5]]:
-    """Синтетический тайл и его рамки. queue: общая очередь классов (баланс), пополняется здесь."""
+    """Синтетический тайл и его рамки. queue: общая очередь классов (баланс), пополняется здесь.
+    gen="v2": на фон с вероятностью P_GRID накладывается сетка, иногда штриховка."""
     bg = pool.background(rng.random() < P_EMPTY_BG)
+    if gen == "v2":
+        if rng.random() < P_GRID:
+            synth_aug.add_grid(bg, rng)
+        if rng.random() < synth_aug.P_HATCH:
+            synth_aug.add_hatch(bg, rng)
     rects: list[tuple[int, int, int, int]] = []
     boxes: list[yc.Box5] = []
     T = yc.TILE
@@ -199,7 +222,7 @@ def make_tile(
     # дистракторы и текст ставятся первыми, чтобы целевые символы с ними не пересекались
     if pool.distractors and rng.random() < P_DISTRACTOR:
         for _ in range(rng.randint(*N_DISTRACTOR)):
-            sym = augment_symbol(rng.choice(pool.distractors), rng)
+            sym = augment_symbol(rng.choice(pool.distractors), rng, gen, pool.bank)
             if sym is None:
                 continue
             r = place(sym, False)
@@ -222,7 +245,7 @@ def make_tile(
         if not queue:
             queue.extend(rng.sample(sorted(crops), len(crops)))
         c = queue.pop()
-        sym = augment_symbol(crops[c], rng)
+        sym = augment_symbol(crops[c], rng, gen, pool.bank)
         if sym is None:
             continue
         r = place(sym, rng.random() < P_ADJACENT)
@@ -242,16 +265,19 @@ def build_synth(
     val_frac: float = 0.1,
     names: list[str] | None = None,
     root: Path | None = None,
+    gen: str = "v1",
 ) -> tuple[Path, dict]:
     """Синтетический датасет из легенды семейства. names: пространство классов (по умолчанию
-    классы легенды семейства; для протокола C объединение пяти легенд), root: каталог датасета."""
+    классы легенды семейства; для протокола C объединение пяти легенд), root: каталог датасета,
+    gen: версия генератора (v1 по умолчанию; v2 пишет в synth_<family>_v2)."""
+    assert gen in GEN_VERSIONS, gen
     rng = random.Random(seed)
     names = names or yc.class_names(family)
     idx = {n: i for i, n in enumerate(names)}
     crops_raw = common.legend_crops(family)
     crops = {idx[k]: t for k, v in crops_raw.items() if (t := trim(v)) is not None}
-    pool = Pool(family, rng)
-    root = root or yc.YOLO_DATA / f"synth_{family}"
+    pool = Pool(family, rng, gen)
+    root = root or yc.YOLO_DATA / (f"synth_{family}" + ("" if gen == "v1" else f"_{gen}"))
     if root.exists():
         shutil.rmtree(root)
     n_val = int(round(n_total * val_frac))
@@ -261,7 +287,7 @@ def build_synth(
     examples = []
     for i in range(n_total):
         split = "val" if i < n_val else "train"
-        img, boxes = make_tile(pool, crops, queue, rng)
+        img, boxes = make_tile(pool, crops, queue, rng, gen)
         yc.write_sample(root, split, f"s{i:05d}", img, boxes)
         if split == "train":
             for b in boxes:
@@ -292,39 +318,53 @@ def build_synth(
         per_class_min=int(counts[own].min()),
         per_class_max=int(counts[own].max()),
     )
+    if gen != "v1":
+        stats["gen"] = gen
     (root / "stats.json").write_text(json.dumps(stats, indent=1))
     return root, stats
 
 
-def run_family(family: str, n: int, epochs: int, patience: int, weights: str, batch: int) -> None:
-    root, stats = build_synth(family, n)
+def run_family(
+    family: str, n: int, epochs: int, patience: int, weights: str, batch: int, gen: str = "v1"
+) -> None:
+    """gen != v1: датасет, прогон обучения, кривые и сырые предсказания получают суффикс _<gen>,
+    результаты v1 не перезаписываются."""
+    sfx = "" if gen == "v1" else f"_{gen}"
+    curve_dir = CURVE_DIR.with_name(CURVE_DIR.name + sfx)
+    raw_dir = RAW_DIR.with_name(RAW_DIR.name + sfx)
+    root, stats = build_synth(family, n, gen=gen)
     print(json.dumps(stats), flush=True)
     t0 = time.time()
-    best = yc.train_yolo(root / "data.yaml", f"synth_{family}", epochs, patience, weights, batch)
+    best = yc.train_yolo(
+        root / "data.yaml", f"synth_{family}{sfx}", epochs, patience, weights, batch
+    )
     train_min = (time.time() - t0) / 60
     from ultralytics import YOLO
 
     model = YOLO(str(best))
     vi, vb = yc.load_val(root)
     curve = yc.val_f1_curve(model, vi, vb)
-    CURVE_DIR.mkdir(parents=True, exist_ok=True)
-    (CURVE_DIR / f"{family}.json").write_text(json.dumps({str(k): v for k, v in curve.items()}))
+    curve_dir.mkdir(parents=True, exist_ok=True)
+    (curve_dir / f"{family}.json").write_text(json.dumps({str(k): v for k, v in curve.items()}))
     t1 = time.time()
-    predict_family(family, model)
+    predict_family(family, model, raw_dir=raw_dir)
     info = dict(family=family, train_min=train_min, predict_s=time.time() - t1, weights=str(best))
-    (CURVE_DIR / f"{family}_info.json").write_text(json.dumps(info))
+    (curve_dir / f"{family}_info.json").write_text(json.dumps(info))
     print(json.dumps(info), flush=True)
 
 
-def predict_family(family: str, model, overwrite: bool = False) -> None:
+def predict_family(
+    family: str, model, overwrite: bool = False, raw_dir: Path | None = None
+) -> None:
     """Сырые предсказания (conf 0.05) на всех размеченных планах семейства; существующие файлы
-    не перезаписываются, если не задан overwrite."""
+    не перезаписываются, если не задан overwrite. raw_dir: по умолчанию RAW_DIR."""
     names = yc.class_names(family)
-    RAW_DIR.mkdir(parents=True, exist_ok=True)
+    raw_dir = raw_dir or RAW_DIR
+    raw_dir.mkdir(parents=True, exist_ok=True)
     for s in common.labeled_plans(subset="all"):
         if s.family != family:
             continue
-        out = RAW_DIR / (Path(s.file_name).stem + ".json")
+        out = raw_dir / (Path(s.file_name).stem + ".json")
         if out.exists() and not overwrite:
             print(s.file_name, "уже есть, пропуск", flush=True)
             continue
@@ -380,6 +420,7 @@ if __name__ == "__main__":
     ap.add_argument("--patience", type=int, default=10)
     ap.add_argument("--weights", default="yolo11n.pt")
     ap.add_argument("--batch", type=int, default=16)
+    ap.add_argument("--gen", choices=list(GEN_VERSIONS), default="v1", help="версия генератора")
     ap.add_argument("--build-only", action="store_true")
     ap.add_argument("--finalize", action="store_true")
     ap.add_argument("--predict-only", action="store_true")
@@ -390,6 +431,6 @@ if __name__ == "__main__":
     elif a.predict_only:
         predict_only(a.family)
     elif a.build_only:
-        print(build_synth(a.family, a.n)[1])
+        print(build_synth(a.family, a.n, gen=a.gen)[1])
     else:
-        run_family(a.family, a.n, a.epochs, a.patience, a.weights, a.batch)
+        run_family(a.family, a.n, a.epochs, a.patience, a.weights, a.batch, a.gen)

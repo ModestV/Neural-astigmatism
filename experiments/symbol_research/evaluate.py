@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 from pathlib import Path
 
 from common import (
@@ -74,6 +75,9 @@ def run(
     summ = summarize(res)
     summ["per_sheet_full"] = res
     sub = "" if subset == "human" else f"_{subset}"
+    ann = os.environ.get("SYMSPOT_ANN", "instances_default.json")
+    if ann != "instances_default.json":
+        sub += "_" + Path(ann).stem.replace("instances_default_", "")
     tag = f"metrics_{protocol}{'_strict' if strict else ''}{sub}.json"
     (OUT / method / tag).write_text(json.dumps(summ, indent=1, default=float))
     if not quiet:

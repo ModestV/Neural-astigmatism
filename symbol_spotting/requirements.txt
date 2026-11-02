@@ -1,0 +1,4 @@
+ultralytics>=8.4.0
+opencv-python>=4.8
+numpy>=1.24
+pymupdf>=1.24  # only for spot_pdf.py (vector PDF)
